@@ -125,6 +125,13 @@ public struct SurfaceTerminalProjection:
                 column += width + 1
             }
             drawing.append(line)
+            if focused,
+               let detail = group.actions.first(where: { $0.id == current })?.detail
+            {
+                for line in wrap(detail, columns: columns) {
+                    drawing.append(theme.caption.apply(line))
+                }
+            }
 
         case .section(let section):
             heading(section.title, into: &drawing, depth: depth)
