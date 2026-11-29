@@ -176,7 +176,10 @@ public struct SurfaceTerminalProjection:
         depth: Int,
         into drawing: inout SurfaceTerminalDrawing
     ) {
-        drawing.append(theme.heading.apply(element.prompt))
+        // An empty prompt leaves the heading to the caller (a dialog with its own header).
+        if !element.prompt.isEmpty {
+            drawing.append(theme.heading.apply(element.prompt))
+        }
         if let detail = element.detail {
             for line in wrap(detail, columns: columns) {
                 drawing.append(theme.caption.apply(line))
