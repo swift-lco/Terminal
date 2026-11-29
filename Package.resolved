@@ -43,7 +43,7 @@
       "location" : "https://github.com/swift-lco/Difference",
       "state" : {
         "branch" : "master",
-        "revision" : "e1bfbba9d1fbb182083b6a1871d7e3883f3ed091"
+        "revision" : "3dafc3991befeff8fd842df00b210a9911bc84aa"
       }
     },
     {
@@ -52,7 +52,7 @@
       "location" : "https://github.com/swift-dsl/DSL",
       "state" : {
         "branch" : "master",
-        "revision" : "a6620d4e06b267e6c51d0668e6d20a3cf5b9f4d4"
+        "revision" : "4d5aee923560685b5650527181182f8d079683b9"
       }
     },
     {

@@ -208,6 +208,72 @@ struct TerminalDifferencePreview {
              TerminalDifferenceRenderer.render(longDifference, options: .plain))
         show("LEGACY RENDER PLAN / EXPLICIT",
              TerminalDifferenceRenderer.render(longDifference, options: .legacy))
+
+        // Word-level inline changes, beside the character-level ones.
+        let sentence = TextDiffer.diff(
+            old: "let sent = mail.send(to: [\"Client A\"], body: \"Tuesday works for me\")\n",
+            new: "let sent = mail.send(to: [\"Client A\", \"Client B\"], body: \"Wednesday works for me\")\n"
+        )
+        for (title, inline) in [
+            ("CHARACTERS", TextDifference.Analysis.Inline.characters),
+            ("WORDS / TEXT", .words(.text)),
+            ("WORDS / CODE", .words(.code)),
+        ] {
+            let analysis = sentence.analyze(options: .init(pairing: .similarity(minimum: 0.3), inline: inline))
+            show("INLINE \(title) / UNIFIED / 100 COLUMNS", TerminalDifferenceRenderer.render(
+                DifferenceLayout.project(analysis, mode: .unified, options: split),
+                options: .init(base: split, style: .filled, width: .fixed(100))
+            ))
+        }
+        let longWords = longDifference.analyze(options: .init(
+            pairing: .similarity(minimum: 0.3), inline: .words(.code)
+        ))
+        show("INLINE WORDS / CODE / SPLIT / CONTENT MAX 100", TerminalDifferenceRenderer.render(
+            DifferenceLayout.project(longWords, mode: .split, options: split),
+            options: .init(base: split, style: .filled, width: .content(padding: 2, limit: 100))
+        ))
+
+        // The compact rendering a model reads: inline marks, then shorter in stated steps.
+        show("COMPACT / WORDS / TEXT", DifferenceRenderer.compact(sentence))
+        show("COMPACT / WORDS / CODE", DifferenceRenderer.compact(sentence, options: .init(tokenization: .code)))
+        show("COMPACT / LONG LINES", DifferenceRenderer.compact(longDifference))
+        show("COMPACT / 72-LINE FILE / NO BUDGET", DifferenceRenderer.compact(difference))
+        let block = TextDiffer.diff(
+            old: "start\nend\n",
+            new: "start\n" + (1...12).map { "added line \($0)" }.joined(separator: "\n") + "\nend\n"
+        )
+        for budget in [nil, 120, 40, 10] as [Int?] {
+            let rendered = DifferenceRenderer.compactWithLevel(
+                TextDiffer.diff(
+                    old: old.joined(separator: "\n") + "\nstart\nend\n",
+                    new: new.joined(separator: "\n") + "\nstart\n"
+                        + (1...12).map { "added line \($0)" }.joined(separator: "\n") + "\nend\n"
+                ),
+                options: .init(budget: budget)
+            )
+            show("COMPACT / BUDGET \(budget.map(String.init) ?? "NONE") → \(rendered.level)", rendered.text)
+        }
+        show("COMPACT / BLOCK OF 12 / BUDGET 80", DifferenceRenderer.compact(block, options: .init(budget: 80)))
+
+        // Structure by identity: changes stated against stable paths, not line numbers.
+        let pageBefore: [TreeTextNode] = [
+            .init(id: "verify", label: "verify", text: "page verify {"),
+            .init(id: "verify/sent", parent: "verify", label: "sent", text: #"let sent = mail.send(body: "Tuesday works");"#),
+            .init(id: "verify/old", parent: "verify", label: "old", text: "let old = 1;"),
+            .init(id: "verify/a", parent: "verify", label: "a", text: "let a = 1;"),
+            .init(id: "verify/b", parent: "verify", label: "b", text: "let b = 2;"),
+        ]
+        let pageAfter: [TreeTextNode] = [
+            .init(id: "verify", label: "verify", text: "page verify {"),
+            .init(id: "verify/sent", parent: "verify", label: "sent", text: #"let sent = mail.send(body: "Wednesday works");"#),
+            .init(id: "verify/b", parent: "verify", label: "b", text: "let b = 2;"),
+            .init(id: "verify/a", parent: "verify", label: "a", text: "let a = 1;"),
+            .init(id: "verify/check", parent: "verify", label: "check", text: "let check = verify();"),
+        ]
+        let tree = try TreeDiffer.make(before: pageBefore, after: pageAfter)
+        show("COMPACT TREE / BY PATH", DifferenceRenderer.compact(tree))
+        show("COMPACT TREE / BUDGET 80", DifferenceRenderer.compact(tree, options: .init(budget: 80)))
+        show("COMPACT TREE / BUDGET 40", DifferenceRenderer.compact(tree, options: .init(budget: 40)))
         print("\nDIFF PREVIEW PASSED")
     }
 
