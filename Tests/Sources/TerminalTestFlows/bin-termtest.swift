@@ -52,6 +52,7 @@ struct TerminalTest {
                 try TerminalGraphDifferenceSmoke.run()
                 try TerminalTreeListSmoke.run()
                 try TerminalSettingsTreeSmoke.run()
+                try SurfaceTerminalSmoke.run()
             case .keys:
                 try TerminalInteractiveSmoke.runKeyProbe()
 

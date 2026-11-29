@@ -29,6 +29,10 @@ let package = Package(
             name: "TerminalGhostty",
             targets: ["TerminalGhostty"]
         ),
+        .library(
+            name: "SurfaceTerminal",
+            targets: ["SurfaceTerminal"]
+        ),
         .executable(
             name: "diffpreview",
             targets: ["TerminalDifferencePreview"]
@@ -72,6 +76,13 @@ let package = Package(
                 .product(name: "Clipboard", package: "Clipboard"),
                 .product(name: "Surface", package: "Surface"),
             ],
+        ),
+        .target(
+            name: "SurfaceTerminal",
+            dependencies: [
+                "Terminal",
+                .product(name: "Surface", package: "Surface"),
+            ]
         ),
         .target(
             name: "TerminalStructuredContent",

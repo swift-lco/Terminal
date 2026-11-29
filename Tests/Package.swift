@@ -83,6 +83,7 @@ let package = Package(
             name: "TerminalTestFlows",
             dependencies: [
                 .product(name: "Terminal", package: "Terminal"),
+                .product(name: "SurfaceTerminal", package: "Terminal"),
                 .product(name: "Surface", package: "Surface"),
                 .product(name: "TerminalStructuredContent", package: "Terminal"),
                 .product(
