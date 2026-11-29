@@ -1,3 +1,4 @@
+import Foundation
 import Primitives
 import Surface
 
@@ -34,7 +35,8 @@ public struct TerminalTreeListItem<ID: Hashable & Sendable>: Sendable, Hashable 
 /// `/` filter that keeps matches with their ancestors and ranks siblings.
 /// A value the caller owns: update it with a new tree, feed it keys, and
 /// render it into a region. Matching is supplied by the caller, so ranking
-/// libraries stay outside Terminal.
+/// libraries stay outside Terminal. Behaviour is `SurfaceTree.State`'s; this
+/// type keeps the keys, the events and the drawing.
 public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
     /// Scores each candidate for a query; absent means no match, higher
     /// ranks first.
@@ -59,38 +61,74 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
     }
 
     public private(set) var tree: Tree<TerminalTreeListItem<ID>>
-    public private(set) var cursor: ID?
-    public private(set) var collapsed: Set<ID>
-    public private(set) var query: String = ""
-    public private(set) var isEditingQuery = false
-    public private(set) var rows: [Row] = []
     /// Rows shown by the last render: one page for counted navigation.
     public private(set) var visibleRows = 1
     private var scroll = 0
-    private let matcher: Matcher
+    private var state: SurfaceTree.State<TerminalTreeListItem<ID>>
+    private let registry: Registry
 
     public init(
         tree: Tree<TerminalTreeListItem<ID>> = .init(),
         collapsed: Set<ID> = [],
         matcher: @escaping Matcher = TerminalTreeList.subsequenceMatcher
     ) {
+        let registry = Registry()
+        self.registry = registry
         self.tree = tree
-        self.collapsed = collapsed
-        self.matcher = matcher
-        rebuild()
+        let nodes = registry.nodes(tree.roots)
+        let surfaceMatcher: SurfaceTree.Matcher = { query, candidates in
+            let typed = candidates.compactMap { candidate in
+                registry.id(for: candidate.id).map { (id: $0, text: candidate.text) }
+            }
+            var scores: [SurfaceIdentifier: Int] = [:]
+            for (id, score) in matcher(query, typed) {
+                scores[registry.identifier(for: id)] = score
+            }
+            return scores
+        }
+        self.state = (try? SurfaceTree.State(
+            roots: nodes,
+            collapsed: Set(collapsed.map(registry.identifier(for:))),
+            matcher: surfaceMatcher
+        )) ?? Self.emptyState(matcher: surfaceMatcher)
     }
 
     /// Replaces the tree, keeping the cursor on the same item when it is
-    /// still shown.
+    /// still shown. A tree that repeats an identifier is refused and the
+    /// previous one stays.
     public mutating func update(
         _ tree: Tree<TerminalTreeListItem<ID>>
     ) {
+        guard (try? state.update(roots: registry.nodes(tree.roots))) != nil else {
+            return
+        }
         self.tree = tree
-        rebuild()
+    }
+
+    public var cursor: ID? {
+        state.cursor.flatMap(registry.id(for:))
+    }
+
+    public var collapsed: Set<ID> {
+        Set(state.collapsed.compactMap(registry.id(for:)))
+    }
+
+    public var query: String {
+        state.query.text
+    }
+
+    public var isEditingQuery: Bool {
+        state.isEditingQuery
+    }
+
+    public var rows: [Row] {
+        state.rows.map { row in
+            Row(item: row.node.item, depth: row.depth, isBranch: row.isBranch, isExpanded: row.isExpanded)
+        }
     }
 
     public var currentItem: TerminalTreeListItem<ID>? {
-        rows.first { $0.item.id == cursor }?.item
+        state.currentRow?.node.item
     }
 
     /// While a query is typed every key belongs to the list.
@@ -106,7 +144,7 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
         guard !query.isEmpty else {
             return nil
         }
-        let leaves = rows.filter { !$0.isBranch }.count
+        let leaves = state.matchCount
         return "/\(query)  ·  \(leaves) \(leaves == 1 ? "match" : "matches")  ·  Esc clears"
     }
 
@@ -116,8 +154,8 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
     ) -> [TerminalTreeListItem<ID>] {
         var nodes = tree.roots
         var result: [TerminalTreeListItem<ID>] = []
-        for ancestor in Self.path(to: id, in: tree.roots) ?? [] {
-            guard let node = nodes.first(where: { $0.value.id == ancestor }) else { break }
+        for ancestor in state.ancestors(of: registry.identifier(for: id)) {
+            guard let node = nodes.first(where: { registry.identifier(for: $0.value.id) == ancestor }) else { break }
             result.append(node.value)
             nodes = node.children
         }
@@ -128,105 +166,70 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
     public mutating func select(
         _ id: ID
     ) {
-        if let path = Self.path(to: id, in: tree.roots) {
-            collapsed.subtract(path)
-        }
-        rebuild()
-        if rows.contains(where: { $0.item.id == id }) {
-            cursor = id
-        }
+        state.select(registry.identifier(for: id))
     }
 
     /// Sets the filter without typing, e.g. from a command line.
     public mutating func filter(
         _ query: String
     ) {
-        self.query = query
-        isEditingQuery = false
-        rebuild(resetCursor: true)
+        if state.isEditingQuery {
+            _ = state.apply(.activate, pageRows: visibleRows)
+        }
+        state.filter(query)
     }
 
     public mutating func handle(
         _ key: SurfaceInput.Key
     ) -> Event? {
-        if isEditingQuery {
-            switch key {
-            case .enter:
-                isEditingQuery = false
-                return nil
-            case .escape:
-                isEditingQuery = false
-                query = ""
-            case .backspace:
-                if query.isEmpty {
-                    isEditingQuery = false
-                    return nil
-                }
-                query.removeLast()
-            case .space:
-                query.append(" ")
-            case .char(let character):
-                query.append(character)
-            default:
-                return nil
-            }
-            rebuild(resetCursor: true)
-            return .queryChanged(query)
-        }
-
-        guard let index = rows.firstIndex(where: { $0.item.id == cursor }) ?? rows.indices.first else {
-            if key == .char("/") {
-                isEditingQuery = true
-            }
+        guard let intent = intent(for: key) else {
             return nil
         }
-        let row = rows[index]
-
-        switch key {
-        case .char("j"), .down:
-            cursor = rows[min(rows.count - 1, index + 1)].item.id
-        case .char("k"), .up:
-            cursor = rows[max(0, index - 1)].item.id
-        case .char("g"), .home:
-            cursor = rows.first?.item.id
-        case .char("G"), .end:
-            cursor = rows.last?.item.id
-        case .char("h"), .left:
-            if row.isBranch, row.isExpanded, query.isEmpty {
-                collapsed.insert(row.item.id)
-                rebuild()
-            } else if let parent = rows[..<index].last(where: { $0.depth < row.depth }) {
-                cursor = parent.item.id
-            }
-        case .char("l"), .right:
-            if row.isBranch, !row.isExpanded {
-                collapsed.remove(row.item.id)
-                rebuild()
-            } else if row.isBranch, index + 1 < rows.count {
-                cursor = rows[index + 1].item.id
-            }
-        case .enter, .space:
-            if row.isBranch {
-                if row.isExpanded, query.isEmpty {
-                    collapsed.insert(row.item.id)
-                } else {
-                    collapsed.remove(row.item.id)
-                }
-                rebuild()
-            } else {
-                return key == .enter ? .activated(row.item.id) : .toggled(row.item.id)
-            }
-        case .char("/"):
-            isEditingQuery = true
-            return nil
-        case .escape where !query.isEmpty:
-            query = ""
-            rebuild(resetCursor: true)
+        let before = query
+        let event = state.apply(intent, pageRows: visibleRows)
+        if query != before {
             return .queryChanged(query)
+        }
+        switch event {
+        case .activated(let identifier)?:
+            return registry.id(for: identifier).map(Event.activated)
+        case .toggled(let identifier)?:
+            return registry.id(for: identifier).map(Event.toggled)
         default:
             return nil
         }
-        return nil
+    }
+
+    /// The list's keys as tree intents: `j k g G h l` and arrows move, Enter
+    /// activates, Space toggles, `/` filters; while the filter is typed,
+    /// characters edit it, Enter keeps it and Esc clears it.
+    private func intent(
+        for key: SurfaceInput.Key
+    ) -> SurfaceIntent? {
+        if isEditingQuery {
+            switch key {
+            case .enter: return .activate
+            case .escape: return .cancel
+            case .backspace: return .edit(.deleteBackward)
+            case .space: return .edit(.insert(" "))
+            case .char(let character): return .edit(.insert(character))
+            default: return nil
+            }
+        }
+        switch key {
+        case .char("j"), .down: return .navigate(.vertical(1))
+        case .char("k"), .up: return .navigate(.vertical(-1))
+        case .char("g"), .home: return .navigate(.first)
+        case .char("G"), .end: return .navigate(.last)
+        case .char("h"), .left: return .collapse
+        case .char("l"), .right: return .expand
+        case .enter: return .activate
+        case .space: return .toggle
+        case .char("/"): return .find
+        // Esc clears a filter; with none it is the caller's.
+        case .escape where !query.isEmpty: return .cancel
+        default: return nil
+        }
     }
 
     /// Indented rows in `region`, scrolled to keep the cursor visible.
@@ -239,7 +242,8 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
             return
         }
         visibleRows = region.rows
-        let index = rows.firstIndex { $0.item.id == cursor } ?? 0
+        let rows = state.rows
+        let index = state.currentIndex ?? 0
         if index < scroll {
             scroll = index
         } else if index >= scroll + region.rows {
@@ -248,18 +252,19 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
         scroll = max(0, min(scroll, max(0, rows.count - region.rows)))
 
         let lines = rows.dropFirst(scroll).prefix(region.rows).map { row -> String in
+            let item = row.node.item
             let marker = row.isBranch ? (row.isExpanded ? "▾ " : "▸ ") : "  "
-            let mark = row.item.mark.isEmpty ? "" : row.item.mark + " "
-            let plain = String(repeating: "  ", count: row.depth) + marker + mark + row.item.title
-            let detail = row.item.detail.isEmpty ? "" : "  " + row.item.detail
-            if row.item.id == cursor {
+            let mark = item.mark.isEmpty ? "" : item.mark + " "
+            let plain = String(repeating: "  ", count: row.depth) + marker + mark + item.title
+            let detail = item.detail.isEmpty ? "" : "  " + item.detail
+            if row.isCurrent {
                 return TerminalStyle(.inverse).apply(
                     TerminalDisplay.fitted(plain + detail, columns: region.columns)
                 )
             }
-            let title = row.isBranch && row.item.style.isEmpty
+            let title = row.isBranch && item.style.isEmpty
                 ? TerminalStyle.bold.apply(plain)
-                : row.item.style.apply(plain)
+                : item.style.apply(plain)
             return TerminalDisplay.clipped(title + TerminalStyle.dim.apply(detail), columns: region.columns)
         }
         frame.write(Array(lines), in: region, zIndex: zIndex)
@@ -293,99 +298,57 @@ public struct TerminalTreeList<ID: Hashable & Sendable>: Sendable {
         }
         return scores
     }
+
+    private static func emptyState(
+        matcher: @escaping SurfaceTree.Matcher
+    ) -> SurfaceTree.State<TerminalTreeListItem<ID>> {
+        // An empty tree has no duplicates, so this cannot fail.
+        (try? SurfaceTree.State(roots: [], matcher: matcher))!
+    }
 }
 
-private extension TerminalTreeList {
-    typealias Node = Tree<TerminalTreeListItem<ID>>.Node
+extension TerminalTreeList {
+    /// Stable identifiers for the caller's IDs. Append-only, so copies of a
+    /// list that share it (and the matcher that reads it) stay consistent.
+    final class Registry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identifiers: [ID: SurfaceIdentifier] = [:]
+        private var ids: [SurfaceIdentifier: ID] = [:]
 
-    mutating func rebuild(
-        resetCursor: Bool = false
-    ) {
-        if query.trimmingCharacters(in: .whitespaces).isEmpty {
-            rows = visible(tree.roots, depth: 0)
-        } else {
-            var candidates: [(id: ID, text: String)] = []
-            Self.collect(tree.roots, into: &candidates)
-            let scores = matcher(query, candidates)
-            rows = matching(tree.roots, depth: 0, scores: scores).flatMap(\.rows)
-        }
-        if resetCursor || !rows.contains(where: { $0.item.id == cursor }) {
-            cursor = (resetCursor ? rows.first { !$0.isBranch } : nil)?.item.id ?? rows.first?.item.id
-        }
-    }
-
-    func visible(
-        _ nodes: [Node],
-        depth: Int
-    ) -> [Row] {
-        nodes.flatMap { node -> [Row] in
-            let isBranch = !node.children.isEmpty
-            let isExpanded = isBranch && !collapsed.contains(node.value.id)
-            let row = Row(item: node.value, depth: depth, isBranch: isBranch, isExpanded: isExpanded)
-            return [row] + (isExpanded ? visible(node.children, depth: depth + 1) : [])
-        }
-    }
-
-    /// Matching subtrees with their best score; siblings rank by it.
-    func matching(
-        _ nodes: [Node],
-        depth: Int,
-        scores: [ID: Int]
-    ) -> [(score: Int, rows: [Row])] {
-        nodes.compactMap { node -> (score: Int, rows: [Row])? in
-            let isBranch = !node.children.isEmpty
-            if let own = scores[node.value.id], isBranch {
-                // A matching branch keeps its whole subtree.
-                let row = Row(item: node.value, depth: depth, isBranch: true, isExpanded: true)
-                return (own, [row] + all(node.children, depth: depth + 1))
+        func identifier(
+            for id: ID
+        ) -> SurfaceIdentifier {
+            lock.lock()
+            defer { lock.unlock() }
+            if let identifier = identifiers[id] {
+                return identifier
             }
-            let children = matching(node.children, depth: depth + 1, scores: scores)
-            let best = ([scores[node.value.id]] + children.map(\.score)).compactMap { $0 }.max()
-            guard let best else {
-                return nil
-            }
-            let row = Row(item: node.value, depth: depth, isBranch: isBranch, isExpanded: isBranch)
-            return (best, [row] + children.flatMap(\.rows))
+            let identifier = SurfaceIdentifier(String(identifiers.count))
+            identifiers[id] = identifier
+            ids[identifier] = id
+            return identifier
         }
-        .enumerated()
-        .sorted { $0.element.score != $1.element.score ? $0.element.score > $1.element.score : $0.offset < $1.offset }
-        .map(\.element)
-    }
 
-    func all(
-        _ nodes: [Node],
-        depth: Int
-    ) -> [Row] {
-        nodes.flatMap { node -> [Row] in
-            let isBranch = !node.children.isEmpty
-            return [Row(item: node.value, depth: depth, isBranch: isBranch, isExpanded: isBranch)]
-                + all(node.children, depth: depth + 1)
+        func id(
+            for identifier: SurfaceIdentifier
+        ) -> ID? {
+            lock.lock()
+            defer { lock.unlock() }
+            return ids[identifier]
         }
-    }
 
-    static func collect(
-        _ nodes: [Node],
-        into candidates: inout [(id: ID, text: String)]
-    ) {
-        for node in nodes {
-            candidates.append((node.value.id, node.value.searchText))
-            collect(node.children, into: &candidates)
-        }
-    }
-
-    static func path(
-        to id: ID,
-        in nodes: [Node]
-    ) -> [ID]? {
-        for node in nodes {
-            if node.value.id == id {
-                return []
-            }
-            if let below = path(to: id, in: node.children) {
-                return [node.value.id] + below
+        func nodes(
+            _ nodes: [Tree<TerminalTreeListItem<ID>>.Node]
+        ) -> [SurfaceTree.Node<TerminalTreeListItem<ID>>] {
+            nodes.map { node in
+                SurfaceTree.Node(
+                    id: identifier(for: node.value.id),
+                    item: node.value,
+                    searchText: node.value.searchText,
+                    children: self.nodes(node.children)
+                )
             }
         }
-        return nil
     }
 }
 
@@ -407,60 +370,10 @@ extension TerminalTreeList {
         _ command: SurfaceIntent.Navigation,
         pageRows: Int
     ) -> Event? {
-        guard !isEditingQuery,
-              !rows.isEmpty else {
+        guard !isEditingQuery else {
             return nil
         }
-
-        let index = rows.firstIndex { $0.item.id == cursor } ?? 0
-
-        switch command {
-        case .first:
-            cursor = rows.first?.item.id
-
-        case .last:
-            cursor = rows.last?.item.id
-
-        case .position(let position):
-            cursor = rows[
-                min(rows.count - 1, max(0, position))
-            ].item.id
-
-        case .horizontal(let steps):
-            let key: SurfaceInput.Key = steps < 0 ? .left : .right
-            var event: Event?
-            for _ in 0..<abs(
-                SurfaceIntent.Navigation.bounded(
-                    steps,
-                    to: rows.count
-                )
-            ) {
-                let before = (cursor, rows.count)
-                event = handle(key) ?? event
-                if before == (cursor, rows.count) {
-                    break
-                }
-            }
-            return event
-
-        case .vertical,
-             .page,
-             .halfPage:
-            guard let steps = command.verticalSteps(
-                pageRows: pageRows
-            ) else {
-                return nil
-            }
-
-            let bounded = SurfaceIntent.Navigation.bounded(
-                steps,
-                to: rows.count
-            )
-            cursor = rows[
-                min(rows.count - 1, max(0, index + bounded))
-            ].item.id
-        }
-
+        _ = state.apply(.navigate(command), pageRows: pageRows)
         return nil
     }
 }
