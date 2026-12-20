@@ -32,7 +32,14 @@ private final class PseudoTerminal: @unchecked Sendable {
     }
 
     func type(_ text: String) {
-        _ = text.withCString { write(near, $0, strlen($0)) }
+        var bytes = Array(text.utf8)[...]
+        while !bytes.isEmpty {
+            let count = bytes.withUnsafeBytes { write(near, $0.baseAddress, $0.count) }
+            // full: the program hasn't read it yet
+            if count < 0, errno == EAGAIN { usleep(1000); continue }
+            guard count > 0 else { return }
+            bytes = bytes.dropFirst(count)
+        }
     }
 
     /// Everything on the person's screen so far.
@@ -80,15 +87,31 @@ enum SecretTests {
         Test("a long paste arrives whole; the rest of it is thrown away") { _ in
             let terminal = try PseudoTerminal()
             let pasted = (0..<40).map { "line \($0) " + String(repeating: "x", count: 64) }.joined(separator: "\n") + "\nEND\n"
-            let answer = terminal.start { $0.lines { $0.hasSuffix("END\n") } }
+            let answer = terminal.start { $0.text { $0.hasSuffix("END\n") } }
             try await terminal.wait("hidden") { !terminal.echoes }
-            // a terminal hands a paste over in pieces, as fast as it is read
-            for line in pasted.split(separator: "\n") {
-                terminal.type(line + "\n")
-                try await Task.sleep(for: .milliseconds(1))
-            }
+            terminal.type(pasted)
             try Expect.equal(await answer.value, pasted, "all of it")
             try Expect.true(!terminal.screen().contains("line 1"), "not on the screen")
+        }
+
+        Test("a single line of any length needs no Return, with or without paste marks") { _ in
+            for (before, after) in [("", ""), ("\u{1B}[200~", "\u{1B}[201~")] {
+                let terminal = try PseudoTerminal()
+                let pasted = String(repeating: "x", count: 5000) + "END"
+                let answer = terminal.start { $0.text { $0.hasSuffix("END") } }
+                try await terminal.wait("hidden") { !terminal.echoes }
+                terminal.type(before + pasted + after)
+                try Expect.equal(await answer.value, pasted, "all of it, without the marks")
+                try Expect.true(terminal.echoes, "echoes again")
+            }
+        }
+
+        Test("Ctrl-D gives up") { _ in
+            let terminal = try PseudoTerminal()
+            let answer = terminal.start { $0.text { _ in false } }
+            try await terminal.wait("hidden") { !terminal.echoes }
+            terminal.type("something\u{04}")
+            try Expect.true(await answer.value == nil, "nothing")
         }
 
         Test("what is shown stays off the scrollback, until Return") { _ in

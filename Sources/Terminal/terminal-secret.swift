@@ -53,10 +53,14 @@ public extension Terminal {
             standard.line()
         }
 
-        /// Lines without being shown, until `isComplete` is true for all of them together; nil
-        /// when input ends first. What comes after that is thrown away.
-        public static func lines(until isComplete: (String) -> Bool) -> String? {
-            standard.lines(until: isComplete)
+        /// Pasted text without being shown, however long its lines are, until `isComplete` is true
+        /// for all of it together; nil on Ctrl-D or when input ends first.
+        ///
+        /// `isComplete` is asked again for every piece that arrives, so nobody has to press
+        /// Return after a paste, and it can say what is still missing. What comes after the end
+        /// is thrown away.
+        public static func text(until isComplete: (String) -> Bool) -> String? {
+            standard.text(until: isComplete)
         }
 
         public var isAvailable: Bool { isatty(input) == 1 && isatty(output) == 1 }
@@ -75,16 +79,32 @@ public extension Terminal {
             }
         }
 
-        public func lines(until isComplete: (String) -> Bool) -> String? {
-            guarded(echo: false, screen: false) {
-                var text = ""
-                while !isComplete(text) {
-                    guard let line = next() else { return nil }
-                    text += line
+        public func text(until isComplete: (String) -> Bool) -> String? {
+            // not by line: a terminal drops what comes after 1024 bytes of one line, the Return
+            // that would end it included
+            guarded(echo: false, screen: false, byLine: false) {
+                var bytes: [UInt8] = []
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = read(input, &buffer, buffer.count)
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0, !buffer[..<count].contains(0x04) else { return nil }
+                    bytes += buffer[..<count]
+                    let text = String(decoding: bytes, as: UTF8.self)
+                        .replacingOccurrences(of: "\u{001B}[200~", with: "")
+                        .replacingOccurrences(of: "\u{001B}[201~", with: "")
+                    if isComplete(text) {
+                        discardRest(&buffer)
+                        return text
+                    }
                 }
-                tcflush(input, TCIFLUSH)
-                return text
             }
+        }
+
+        /// The end of the paste, until nothing more comes for a moment.
+        private func discardRest(_ buffer: inout [UInt8]) {
+            var waiting = pollfd(fd: input, events: Int16(POLLIN), revents: 0)
+            while poll(&waiting, 1, 100) > 0, read(input, &buffer, buffer.count) > 0 {}
         }
 
         /// One line with its newline. A terminal hands out at most a line per read, so nothing
@@ -114,6 +134,7 @@ public extension Terminal {
         private func guarded<Result>(
             echo: Bool,
             screen: Bool,
+            byLine: Bool = true,
             _ body: () -> Result
         ) -> Result {
             var attributes = termios()
@@ -145,6 +166,13 @@ public extension Terminal {
             if !echo {
                 var hidden = attributes
                 hidden.c_lflag &= ~tcflag_t(ECHO)
+                if !byLine {
+                    hidden.c_lflag &= ~tcflag_t(ICANON)
+                    withUnsafeMutableBytes(of: &hidden.c_cc) {
+                        $0[Int(VMIN)] = 1
+                        $0[Int(VTIME)] = 0
+                    }
+                }
                 tcsetattr(input, TCSANOW, &hidden)
             }
             return body()
