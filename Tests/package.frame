@@ -7,5 +7,6 @@ let tests: Tests = .{
         .ghostty = ["t_terminal_ghostty"],
         .graph = ["t_terminal_graph"],
         .reporting = ["t_terminal_reporting"],
+        .secret = ["t_terminal_secret"],
     },
 };

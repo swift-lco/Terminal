@@ -31,6 +31,10 @@ let package = Package(
             name: "t_terminal_navigation",
             targets: ["TerminalNavigationTests"]
         ),
+        .executable(
+            name: "t_terminal_secret",
+            targets: ["TerminalSecretTests"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/swift-lco/Difference", branch: "master"),
@@ -76,6 +80,13 @@ let package = Package(
             dependencies: [
                 .product(name: "Terminal", package: "Terminal"),
                 .product(name: "Primitives", package: "Primitives"),
+                .product(name: "Testing", package: "Testing"),
+            ]
+        ),
+        .executableTarget(
+            name: "TerminalSecretTests",
+            dependencies: [
+                .product(name: "Terminal", package: "Terminal"),
                 .product(name: "Testing", package: "Testing"),
             ]
         ),
