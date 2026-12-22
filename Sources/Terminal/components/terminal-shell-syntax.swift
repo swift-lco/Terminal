@@ -138,13 +138,23 @@ public enum TerminalShellSyntax {
     /// Styled rows within `columns`. A line that fits stays one row; else
     /// each pipeline stage or listed command starts a row of its own, and a
     /// stage still too long wraps between words under a deeper indent.
+    ///
+    /// A command of several lines (a script, a here-document) keeps its
+    /// lines: each is laid out on its own, so what will run reads as it
+    /// was written. A word wider than the row is cut across rows; nothing
+    /// is left beyond the edge.
     public static func rows(
         _ line: String,
         columns: Int
     ) -> [String] {
+        if line.contains("\n") {
+            return line
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .flatMap { $0.isEmpty ? [""] : rows(String($0), columns: columns) }
+        }
         let tokens = tokens(line)
         let width = max(8, columns)
-        if TerminalDisplay.width(of: line) <= width, !line.contains("\n") {
+        if TerminalDisplay.width(of: line) <= width {
             return [tokens.map(styled).joined()]
         }
 
@@ -174,8 +184,23 @@ public enum TerminalShellSyntax {
                     row = lead + "    "
                     used = row.count
                 }
-                row += token.role == .space ? " " : styled(token)
-                used += size
+                if token.role == .space {
+                    row += " "
+                    used += 1
+                    continue
+                }
+                // A word that still does not fit is cut where the row ends.
+                var rest = token.text
+                while TerminalDisplay.width(of: rest) > width - used, rest.count > 1 {
+                    let room = max(1, width - used)
+                    row += style(token.role).apply(String(rest.prefix(room)))
+                    rest = String(rest.dropFirst(room))
+                    rows.append(trimmedEnd(row))
+                    row = lead + "    "
+                    used = row.count
+                }
+                row += style(token.role).apply(rest)
+                used += TerminalDisplay.width(of: rest)
             }
             rows.append(trimmedEnd(row))
         }
